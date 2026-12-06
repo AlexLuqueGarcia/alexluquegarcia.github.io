@@ -16,13 +16,19 @@
 //
 // Ops
 //   get-board  (iPhone, hubs) ?since=<version>[&wake=1]  → 200 sealed board | 204 nothing newer
-//              headers x-room-version, x-room-mac-at (ms, when the hub last wrote), x-room-hub
+//              headers x-room-version, x-room-mac-at (ms, when the hub last wrote), x-room-hub,
+//              x-room-epoch, x-room-holder, x-room-phase
 //   send       (iPhone, hubs) body: one sealed request    → 200 {ok}
-//   put-board  (hub)    ?version=<n>&hub=<mac|desk>, body: sealed board (empty body = just "I'm here")
-//              → 200 {ok, prev: {at, hub}}: who wrote before this one
-//   take       (hub)    → 200 {now, active, items: [base64 sealed requests]} (taken items are deleted)
-//   put-state  (hub)    body: sealed full history (backup)
+//   claim      (hub)    ?hub=<mac|desk> → 200 {epoch, holder, phase, granted, checkpoint} | 409 (see below)
+//   lease      (hub)    → 200 the same, without changing anything
+//   put-board  (hub)    ?epoch=<n>&hub=<mac|desk>&version=<n>, body: sealed board (empty body = just "I'm here")
+//              → 200 {ok, prev: {at, hub}} | 409 stale-epoch: this hub no longer leads, nothing was written
+//   take       (hub)    ?epoch=&hub= → 200 {now, active, items: [base64 sealed requests]} | 409 (taken items are deleted)
+//   put-state  (hub)    ?epoch=&hub=, body: sealed full history (backup) | 409
+//   put-checkpoint (fenced desktop) ?epoch=<its epoch>&hub=desk&id=<id>&version=<n>, body: board length + board + history
+//   ack-replay (Mac)    ?epoch=<claimed epoch>&id=<checkpoint id> → 200 and the Mac holds the lease
 //   get-state  (hub)    → 200 sealed history | 404
+//
 
 export const config = { matcher: '/api/room' };
 
@@ -100,9 +106,36 @@ function bunnyTime(text) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+// Who may write is decided here, not by the hubs' clocks. `lease.json` holds the leadership epoch:
+//   { epoch, holder: 'mac'|'desk', phase: 'active'|'handback', at, base,
+//     // handback only (the Mac asked for the lead back; the desktop is fenced):
+//     claimant: 'mac', fenced, fencedAt, touchedAt, checkpoint?: { id, version, by: 'desk'|'mailbox', at } }
+// Every write and every take carries `epoch` and `hub`, and is refused with 409 unless they are the
+// lease's, in phase 'active'. A claim bumps the epoch, so a hub that was in the middle of a write is
+// refused at commit: the lease is read before the write and again after it. Bunny Storage has no
+// compare-and-swap, so a write that loses the race can still land in its own epoch's slot (`e<epoch>/`),
+// which nobody reads after the flip; it can't reach a slot that the new epoch's holder or the iPhone reads.
+//
+// Handing the lead back is in three steps, so the Mac never writes before it has what the desktop did:
+//   1. claim (Mac): the epoch goes up and the desktop is fenced. Its writes are refused from now on.
+//   2. checkpoint (desktop): its last board and history, one request, written before the lease marks
+//      it, under an id the desktop keeps so a retry after a lost answer is the same checkpoint. If the
+//      desktop is gone (its head is older than the stale limit, or it hasn't answered within the grace
+//      period), the mailbox seals what is already stored as the checkpoint.
+//   3. ack-replay (Mac): after the Mac has merged and saved everything through that checkpoint. Only
+//      then does the Mac hold the lease in phase 'active' and may it write or take.
+// Every step can be repeated with the same arguments and gives the same answer.
+
+const int = (name, fallback) => (Number.isFinite(parseInt(process.env[name], 10)) ? parseInt(process.env[name], 10) : fallback);
+const staleMs = () => int('ROOM_STALE_MS', 150_000);
+const graceMs = () => int('ROOM_GRACE_MS', 60_000);
+
+const slotOf = (epoch) => (epoch > 0
+  ? { board: `e${epoch}/board.bin`, state: `e${epoch}/state.bin`, head: `e${epoch}/head.txt` }
+  : { board: 'board.bin', state: 'state.bin', head: 'head.txt' });
+
 // "<version> <ms> <hub>"; older heads have no hub, and only the Mac wrote those.
-async function head(box) {
-  const raw = await bunny('GET', `${box}/head.txt`);
+function parseHead(raw) {
   const [version, at, hub] = (raw ? new TextDecoder().decode(raw) : '').trim().split(' ');
   return {
     version: Number.isFinite(parseInt(version, 10)) ? parseInt(version, 10) : 0,
@@ -110,6 +143,74 @@ async function head(box) {
     hub: HUBS.includes(hub) ? hub : 'mac',
   };
 }
+
+async function readLease(box) {
+  const raw = await bunny('GET', `${box}/lease.json`);
+  if (raw) return JSON.parse(new TextDecoder().decode(raw));
+  // No lease yet: the mailbox as it was before epochs, led by whoever wrote the head last.
+  const { hub } = parseHead(await bunny('GET', `${box}/head.txt`));
+  return { epoch: 0, holder: hub, phase: 'active', at: 0 };
+}
+
+// Writes the lease and reads it back: false when another claim got there first.
+async function writeLease(box, lease) {
+  const text = JSON.stringify(lease);
+  await bunny('PUT', `${box}/lease.json`, new TextEncoder().encode(text));
+  const back = await bunny('GET', `${box}/lease.json`);
+  return !!back && new TextDecoder().decode(back) === text;
+}
+
+const sameLease = (a, b) => a.epoch === b.epoch && a.holder === b.holder && a.phase === b.phase && a.fenced === b.fenced
+  && (a.checkpoint?.id ?? null) === (b.checkpoint?.id ?? null);
+
+// Where the board, history and head are read from for this lease.
+function source(lease) {
+  if (lease.phase === 'handback') {
+    const cp = lease.checkpoint;
+    if (cp?.by === 'desk') return { board: `e${lease.fenced}/cp-${cp.id}/board.bin`, state: `e${lease.fenced}/cp-${cp.id}/state.bin`, head: null, cp };
+    return slotOf(lease.fenced);
+  }
+  return slotOf(lease.epoch);
+}
+
+async function readHead(box, lease) {
+  const from = source(lease);
+  if (from.cp) return { version: from.cp.version, at: from.cp.at, hub: 'desk' };
+  let raw = await bunny('GET', `${box}/${from.head}`);
+  // A claim that stopped before it copied: the epoch before has it.
+  if (!raw && lease.base?.cp) return { version: lease.base.cp.version, at: lease.base.cp.at, hub: 'desk' };
+  if (!raw && lease.base) raw = await bunny('GET', `${box}/${lease.base.head}`);
+  return parseHead(raw);
+}
+
+async function readObject(box, lease, name) {
+  const from = source(lease);
+  return (await bunny('GET', `${box}/${from[name]}`)) ?? (lease.base ? bunny('GET', `${box}/${lease.base[name]}`) : null);
+}
+
+// Copies board, history and head from one source into a new epoch's slot.
+async function copyInto(box, from, to, head) {
+  for (const name of ['board', 'state']) {
+    const data = await bunny('GET', `${box}/${from[name]}`);
+    if (data) await bunny('PUT', `${box}/${to[name]}`, data);
+  }
+  await bunny('PUT', `${box}/${to.head}`, new TextEncoder().encode(`${head.version} ${head.at} ${head.hub}`));
+}
+
+const refuse = (lease, error = 'stale-epoch') => new Response(JSON.stringify({ error, epoch: lease.epoch, holder: lease.holder, phase: lease.phase, fenced: lease.fenced ?? null }),
+  { status: 409, headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json' } });
+
+// Null when this hub may write now; otherwise the 409 to send.
+function gate(lease, query) {
+  const epoch = parseInt(query.get('epoch'), 10) || 0;
+  const hub = HUBS.includes(query.get('hub')) ? query.get('hub') : 'mac';
+  return lease.phase === 'active' && lease.epoch === epoch && lease.holder === hub ? null : refuse(lease);
+}
+
+const view = (lease, head) => ({
+  ok: true, epoch: lease.epoch, holder: lease.holder, phase: lease.phase, granted: lease.phase === 'active',
+  fenced: lease.fenced ?? null, checkpoint: lease.checkpoint ?? null, prev: head ? { at: head.at, hub: head.hub } : undefined,
+});
 
 async function readBody(request, most) {
   const length = parseInt(request.headers.get('content-length') || '0', 10);
@@ -121,6 +222,41 @@ async function readBody(request, most) {
 const plain = (status, headers = {}) => new Response(null, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 const json = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json' } });
 const bytes = (data, headers = {}) => new Response(data, { status: 200, headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/octet-stream', ...headers } });
+
+// The Mac or the desktop takes a new epoch. Safe to repeat: a Mac that already asked gets the same epoch.
+async function claim(box, hub) {
+  const lease = await readLease(box);
+  const now = Date.now();
+  const head = await readHead(box, lease);
+  const quiet = now - head.at > staleMs();
+  const make = (next, from, copy) => ({ next, from, copy });
+  let plan;
+  if (hub === 'desk') {
+    if (lease.phase === 'handback' && now - (lease.touchedAt || 0) <= staleMs()) return refuse(lease, 'mac-is-taking-back');
+    if (lease.phase === 'active' && lease.holder === 'mac' && !quiet) return refuse(lease, 'mac-is-writing');
+    plan = make({ epoch: lease.epoch + 1, holder: 'desk', phase: 'active', at: now }, source(lease), true);
+  } else if (lease.phase === 'handback') {
+    // The Mac asking again (a lost answer, or waiting for the desktop): the same epoch.
+    let next = { ...lease, touchedAt: now };
+    if (!lease.checkpoint && (now - lease.fencedAt > graceMs() || quiet)) {
+      next.checkpoint = { id: 'mailbox', version: head.version, by: 'mailbox', at: head.at };
+    }
+    if (!(await writeLease(box, next))) return refuse(await readLease(box), 'lost-race');
+    return json(view(next, head));
+  } else if (lease.holder === 'desk') {
+    // Fence the desktop. If it is gone, what the mailbox holds is the checkpoint.
+    const next = { epoch: lease.epoch + 1, holder: 'desk', phase: 'handback', at: now, claimant: 'mac', fenced: lease.epoch, fencedAt: now, touchedAt: now, base: source(lease) };
+    if (quiet) next.checkpoint = { id: 'mailbox', version: head.version, by: 'mailbox', at: head.at };
+    if (!(await writeLease(box, next))) return refuse(await readLease(box), 'lost-race');
+    return json(view(next, head));
+  } else {
+    plan = make({ epoch: lease.epoch + 1, holder: 'mac', phase: 'active', at: now }, source(lease), true);
+  }
+  plan.next.base = plan.from;
+  if (!(await writeLease(box, plan.next))) return refuse(await readLease(box), 'lost-race');
+  await copyInto(box, plan.from, slotOf(plan.next.epoch), { ...head, at: head.at });
+  return json(view(plan.next, head));
+}
 
 export default async function middleware(request) {
   if (request.method !== 'POST') return plain(405);
@@ -139,12 +275,25 @@ export default async function middleware(request) {
       case 'get-board': {
         if (query.get('wake') === '1') await bunny('PUT', `${box}/in/_active`, new TextEncoder().encode(String(Date.now())));
         const since = parseInt(query.get('since'), 10) || 0;
-        const { version, at, hub } = await head(box);
-        const headers = { 'x-room-version': String(version), 'x-room-mac-at': String(at), 'x-room-hub': hub };
+        const lease = await readLease(box);
+        const { version, at, hub } = await readHead(box, lease);
+        const headers = {
+          'x-room-version': String(version), 'x-room-mac-at': String(at), 'x-room-hub': hub,
+          'x-room-epoch': String(lease.epoch), 'x-room-holder': lease.holder, 'x-room-phase': lease.phase,
+        };
         if (version <= since) return plain(204, headers);
-        const board = await bunny('GET', `${box}/board.bin`);
+        const board = await readObject(box, lease, 'board');
         if (!board) return plain(204, headers);
         return bytes(board, headers);
+      }
+      case 'lease': {
+        const lease = await readLease(box);
+        return json(view(lease, await readHead(box, lease)));
+      }
+      case 'claim': {
+        const hub = query.get('hub');
+        if (!HUBS.includes(hub)) return plain(400);
+        return await claim(box, hub);
       }
       case 'send': {
         const body = await readBody(request, MAX_REQUEST);
@@ -159,12 +308,22 @@ export default async function middleware(request) {
         const hub = HUBS.includes(query.get('hub')) ? query.get('hub') : 'mac';
         const body = await readBody(request, MAX_BODY);
         if (!body) return plain(413);
-        const prev = await head(box);
-        if (body.length) await bunny('PUT', `${box}/board.bin`, body);
-        await bunny('PUT', `${box}/head.txt`, new TextEncoder().encode(`${version} ${Date.now()} ${hub}`));
-        return json({ ok: true, prev: { at: prev.at, hub: prev.hub } });
+        const lease = await readLease(box);
+        const refused = gate(lease, query);
+        if (refused) return refused;
+        const slot = slotOf(lease.epoch);
+        const prev = await readHead(box, lease);
+        if (body.length) await bunny('PUT', `${box}/${slot.board}`, body);
+        await bunny('PUT', `${box}/${slot.head}`, new TextEncoder().encode(`${version} ${Date.now()} ${hub}`));
+        // Commit: still the same lease after the write, or this write didn't happen.
+        const after = await readLease(box);
+        if (!sameLease(after, lease)) return refuse(after);
+        return json({ ok: true, prev: { at: prev.at, hub: prev.hub }, epoch: lease.epoch });
       }
       case 'take': {
+        const lease = await readLease(box);
+        const refused = gate(lease, query);
+        if (refused) return refused;
         const items = await list(`${box}/in`);
         const active = items.find((item) => item.ObjectName === '_active');
         const waiting = items.filter((item) => !item.IsDirectory && item.ObjectName.endsWith('.bin'))
@@ -174,16 +333,62 @@ export default async function middleware(request) {
           await bunny('DELETE', `${box}/in/${name}`).catch(() => {});
           return data ? base64(data) : null;
         }));
+        // What was taken is handed over even if a claim came in meanwhile: it is already deleted, and the
+        // hub puts it in its checkpoint.
         return json({ now: Date.now(), active: active ? bunnyTime(active.LastChanged || active.DateCreated) : null, items: taken.filter(Boolean) });
       }
       case 'put-state': {
         const body = await readBody(request, MAX_BODY);
         if (!body || !body.length) return plain(body ? 400 : 413);
-        await bunny('PUT', `${box}/state.bin`, body);
+        const lease = await readLease(box);
+        const refused = gate(lease, query);
+        if (refused) return refused;
+        await bunny('PUT', `${box}/${slotOf(lease.epoch).state}`, body);
+        const after = await readLease(box);
+        if (!sameLease(after, lease)) return refuse(after);
         return json({ ok: true });
       }
+      case 'put-checkpoint': {
+        // body: 4 bytes (big endian) board length, the sealed board, the sealed history
+        const id = query.get('id') || '';
+        const version = parseInt(query.get('version'), 10);
+        const epoch = parseInt(query.get('epoch'), 10) || 0;
+        if (!/^[A-Za-z0-9-]{8,64}$/.test(id) || !Number.isFinite(version) || version < 0) return plain(400);
+        const body = await readBody(request, 2 * MAX_BODY);
+        if (!body || body.length < 4) return plain(body ? 400 : 413);
+        const lease = await readLease(box);
+        if (lease.phase !== 'handback' || lease.fenced !== epoch || query.get('hub') !== 'desk') return refuse(lease);
+        if (lease.checkpoint) return lease.checkpoint.id === id ? json({ ...view(lease), duplicate: true }) : refuse(lease, 'checkpoint-sealed');
+        const split = 4 + new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(0);
+        if (split > body.length) return plain(400);
+        const dir = `${box}/e${lease.fenced}/cp-${id}`;
+        await bunny('PUT', `${dir}/state.bin`, body.subarray(split));
+        await bunny('PUT', `${dir}/board.bin`, body.subarray(4, split));
+        // The lease is what makes it a checkpoint: it names it only after both are stored.
+        const current = await readLease(box);
+        if (current.phase !== 'handback' || current.fenced !== epoch) return refuse(current);
+        if (current.checkpoint) return current.checkpoint.id === id ? json({ ...view(current), duplicate: true }) : refuse(current, 'checkpoint-sealed');
+        const next = { ...current, checkpoint: { id, version, by: 'desk', at: Date.now() } };
+        if (!(await writeLease(box, next))) return refuse(await readLease(box), 'lost-race');
+        return json(view(next));
+      }
+      case 'ack-replay': {
+        const id = query.get('id') || '';
+        const epoch = parseInt(query.get('epoch'), 10) || 0;
+        const lease = await readLease(box);
+        if (lease.epoch !== epoch) return refuse(lease);
+        // Repeated after a lost answer: the Mac already holds the lease for this checkpoint.
+        if (lease.phase === 'active' && lease.holder === 'mac' && lease.replayed === id) return json({ ...view(lease), duplicate: true });
+        if (lease.phase !== 'handback' || !lease.checkpoint || lease.checkpoint.id !== id) return refuse(lease, 'no-such-checkpoint');
+        const head = await readHead(box, lease);
+        const next = { epoch: lease.epoch, holder: 'mac', phase: 'active', at: Date.now(), replayed: id, base: source(lease) };
+        if (!(await writeLease(box, next))) return refuse(await readLease(box), 'lost-race');
+        // Written after the lease: a copy that stops halfway is read from `base` until it is redone.
+        await copyInto(box, source(lease), slotOf(epoch), { version: head.version, at: Date.now(), hub: 'mac' });
+        return json(view(next, head));
+      }
       case 'get-state': {
-        const state = await bunny('GET', `${box}/state.bin`);
+        const state = await readObject(box, await readLease(box), 'state');
         return state ? bytes(state) : plain(404);
       }
       default:
