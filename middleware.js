@@ -11,19 +11,25 @@
 // HTTPS. Only the token's SHA-256 is below; the token itself is not in this repo. Anything else
 // gets a 401 before Bunny is touched.
 //
-// Two hubs can lead the team: Alex's Mac ("mac") and, while the Mac is away, the office desktop
-// ("desk"). Whichever leads writes the board; the head says who wrote it last and when.
+// Two hubs can lead the team: the office desktop ("desk", the main hub, never asleep) and Alex's Mac
+// ("mac", its backup and the builder). Whichever leads writes the board; the head says who wrote it last
+// and when, and the other takes the lead only once that head is older than the stale limit.
 //
 // Ops
 //   get-board  (iPhone, hubs) ?since=<version>[&wake=1]  → 200 sealed board | 204 nothing newer
 //              headers x-room-version, x-room-mac-at (ms, when the hub last wrote), x-room-hub,
 //              x-room-epoch, x-room-holder, x-room-phase
 //   send       (iPhone, hubs) body: one sealed request    → 200 {ok}
-//   claim      (hub)    ?hub=<mac|desk> → 200 {epoch, holder, phase, granted, checkpoint} | 409 (see below)
+//   claim      (hub)    ?hub=<mac|desk> → 200 {epoch, holder, phase, granted, checkpoint} | 409 (see below;
+//              a hub claims only from one whose head is older than the stale limit: mac-is-writing, desk-is-leading,
+//              or from a Mac that yielded. A desk refused while the Mac writes is noted as asking: take tells the Mac)
 //   lease      (hub)    → 200 the same, without changing anything
 //   put-board  (hub)    ?epoch=<n>&hub=<mac|desk>&version=<n>, body: sealed board (empty body = just "I'm here")
 //              → 200 {ok, prev: {at, hub}} | 409 stale-epoch: this hub no longer leads, nothing was written
-//   take       (hub)    ?epoch=&hub= → 200 {now, active, items: [base64 sealed requests]} | 409 (taken items are deleted)
+//   take       (hub)    ?epoch=&hub= → 200 {now, active, desk, items: [base64 sealed requests]} | 409 (taken items are
+//              deleted; `desk` is when the desktop last asked for the lead, ms, if it has)
+//   yield      (Mac)    ?epoch=&hub=mac → 200 the lease, phase 'yielded': the Mac wrote its last board and history and
+//              stops; the desktop's next claim is granted however fresh the Mac's head is | 409
 //   put-state  (hub)    ?epoch=&hub=, body: sealed full history (backup) | 409
 //   put-checkpoint (fenced desktop) ?epoch=<its epoch>&hub=desk&id=<id>&version=<n>, body: board length + board + history
 //   ack-replay (Mac)    ?epoch=<claimed epoch>&id=<checkpoint id> → 200 and the Mac holds the lease
@@ -107,7 +113,7 @@ function bunnyTime(text) {
 }
 
 // Who may write is decided here, not by the hubs' clocks. `lease.json` holds the leadership epoch:
-//   { epoch, holder: 'mac'|'desk', phase: 'active'|'handback', at, base,
+//   { epoch, holder: 'mac'|'desk', phase: 'active'|'handback'|'yielded', at, base,
 //     // handback only (the Mac asked for the lead back; the desktop is fenced):
 //     claimant: 'mac', fenced, fencedAt, touchedAt, checkpoint?: { id, version, by: 'desk'|'mailbox', at } }
 // Every write and every take carries `epoch` and `hub`, and is refused with 409 unless they are the
@@ -125,6 +131,13 @@ function bunnyTime(text) {
 //   3. ack-replay (Mac): after the Mac has merged and saved everything through that checkpoint. Only
 //      then does the Mac hold the lease in phase 'active' and may it write or take.
 // Every step can be repeated with the same arguments and gives the same answer.
+//
+// Giving the lead back to the desktop, the main hub, once it is back (after a restart, say): the desktop's claim is
+// refused while the Mac writes, and noted (`in/_desk`), which the Mac sees in its next take. The Mac finishes what
+// it is writing, steps down, writes its last board and history, and yields. Nothing is cut off: the Mac yields
+// only between its own writes, and a yielded lease refuses any later write or take from it, so what the desktop
+// copies into its new epoch is everything the Mac committed. A desktop that never comes for it leaves the lead to
+// the Mac's next claim.
 
 const int = (name, fallback) => (Number.isFinite(parseInt(process.env[name], 10)) ? parseInt(process.env[name], 10) : fallback);
 const staleMs = () => int('ROOM_STALE_MS', 150_000);
@@ -233,7 +246,11 @@ async function claim(box, hub) {
   let plan;
   if (hub === 'desk') {
     if (lease.phase === 'handback' && now - (lease.touchedAt || 0) <= staleMs()) return refuse(lease, 'mac-is-taking-back');
-    if (lease.phase === 'active' && lease.holder === 'mac' && !quiet) return refuse(lease, 'mac-is-writing');
+    if (lease.phase === 'active' && lease.holder === 'mac' && !quiet) {
+      // The desktop is back and wants the lead: the Mac hears of it in its next take, and yields.
+      await bunny('PUT', `${box}/in/_desk`, new TextEncoder().encode(String(now)));
+      return refuse(lease, 'mac-is-writing');
+    }
     plan = make({ epoch: lease.epoch + 1, holder: 'desk', phase: 'active', at: now }, source(lease), true);
   } else if (lease.phase === 'handback') {
     // The Mac asking again (a lost answer, or waiting for the desktop): the same epoch.
@@ -244,7 +261,10 @@ async function claim(box, hub) {
     if (!(await writeLease(box, next))) return refuse(await readLease(box), 'lost-race');
     return json(view(next, head));
   } else if (lease.holder === 'desk') {
-    // Fence the desktop. If it is gone, what the mailbox holds is the checkpoint.
+    // The desktop is the main hub and the Mac its backup: the Mac takes over only once the desktop has gone
+    // quiet, as the desktop does from the Mac. While the desktop writes, the Mac follows its board.
+    if (!quiet) return refuse(lease, 'desk-is-leading');
+    // Fence the desktop. It is gone, so what the mailbox holds is the checkpoint.
     const next = { epoch: lease.epoch + 1, holder: 'desk', phase: 'handback', at: now, claimant: 'mac', fenced: lease.epoch, fencedAt: now, touchedAt: now, base: source(lease) };
     if (quiet) next.checkpoint = { id: 'mailbox', version: head.version, by: 'mailbox', at: head.at };
     if (!(await writeLease(box, next))) return refuse(await readLease(box), 'lost-race');
@@ -326,6 +346,7 @@ export default async function middleware(request) {
         if (refused) return refused;
         const items = await list(`${box}/in`);
         const active = items.find((item) => item.ObjectName === '_active');
+        const desk = items.find((item) => item.ObjectName === '_desk');
         const waiting = items.filter((item) => !item.IsDirectory && item.ObjectName.endsWith('.bin'))
           .map((item) => item.ObjectName).sort().slice(0, 30);
         const taken = await Promise.all(waiting.map(async (name) => {
@@ -335,7 +356,8 @@ export default async function middleware(request) {
         }));
         // What was taken is handed over even if a claim came in meanwhile: it is already deleted, and the
         // hub puts it in its checkpoint.
-        return json({ now: Date.now(), active: active ? bunnyTime(active.LastChanged || active.DateCreated) : null, items: taken.filter(Boolean) });
+        return json({ now: Date.now(), active: active ? bunnyTime(active.LastChanged || active.DateCreated) : null,
+          desk: desk ? bunnyTime(desk.LastChanged || desk.DateCreated) : null, items: taken.filter(Boolean) });
       }
       case 'put-state': {
         const body = await readBody(request, MAX_BODY);
@@ -386,6 +408,18 @@ export default async function middleware(request) {
         // Written after the lease: a copy that stops halfway is read from `base` until it is redone.
         await copyInto(box, source(lease), slotOf(epoch), { version: head.version, at: Date.now(), hub: 'mac' });
         return json(view(next, head));
+      }
+      case 'yield': {
+        const lease = await readLease(box);
+        const epoch = parseInt(query.get('epoch'), 10) || 0;
+        // Repeated after a lost answer: already yielded.
+        if (lease.phase === 'yielded' && lease.holder === 'mac' && lease.epoch === epoch) return json({ ...view(lease), duplicate: true });
+        if (query.get('hub') !== 'mac') return refuse(lease);
+        const refused = gate(lease, query);
+        if (refused) return refused;
+        const next = { ...lease, phase: 'yielded', yieldedAt: Date.now() };
+        if (!(await writeLease(box, next))) return refuse(await readLease(box), 'lost-race');
+        return json(view(next, await readHead(box, next)));
       }
       case 'get-state': {
         const state = await readObject(box, await readLease(box), 'state');
